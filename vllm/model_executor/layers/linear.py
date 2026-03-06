@@ -967,6 +967,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
+        self.v_head_size = 128
         input_size = self.hidden_size
         output_size = (
             self.num_heads * self.head_size
