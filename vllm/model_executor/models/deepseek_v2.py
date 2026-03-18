@@ -27,6 +27,8 @@
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
+import re
+import os
 
 import torch
 from torch import nn
@@ -1172,6 +1174,26 @@ class DeepseekV2Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+    
+    def _sequence_parallel_chunk_impl(self, x: torch.Tensor) -> torch.Tensor:
+        if not bool(int(os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1","0"))):
+            return x
+
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+
+        # all_gather needs the sequence length to be divisible by tp_size
+        seq_len = x.size(0)
+        remainder = seq_len % tp_size
+        if remainder != 0:
+            pad_len = tp_size - remainder
+            y = nn.functional.pad(x, (0, 0, 0, pad_len))
+        else:
+            y = x
+
+        chunk = y.shape[0] // tp_size
+        start = tp_rank * chunk
+        return torch.narrow(y, 0, start, chunk)    
 
     def forward(
         self,
@@ -1182,7 +1204,7 @@ class DeepseekV2Model(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
-                hidden_states = inputs_embeds
+                hidden_states = self._sequence_parallel_chunk_impl(inputs_embeds)
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -1418,6 +1440,11 @@ class DeepseekV2ForCausalLM(
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
+            
+            _id = "".join(re.findall(r'model\.layers\.(\d+)\.', name))
+            _id = int(_id) if _id != '' else 0
+            if _id >= self.config.num_hidden_layers:
+                continue
 
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
@@ -1457,6 +1484,10 @@ class DeepseekV2ForCausalLM(
                     continue
 
                 if is_pp_missing_parameter(name, self):
+                    continue
+                
+                if  name not in params_dict:
+                    print(f"name is {name}")
                     continue
 
                 param = params_dict[name]
@@ -1576,7 +1607,7 @@ class DeepseekV2ForCausalLM(
                         )
                         weight_loader(param, loaded_weight)
             if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                `loaded_params.add(name)
 
         return loaded_params
 
